@@ -924,6 +924,106 @@ await test("model discovery answers from the curated catalogue without a key", a
   );
 });
 
+await test("a live refresh lists Mistral models newer than models.dev", async () => {
+  // Mistral 5 Flash and Nano shipped on 2026-12-17. models.dev listed them
+  // under gateway providers but not yet under its `mistral` lobe, so a refresh
+  // that read only that lobe returned the same list as before the release.
+  const original = globalThis.fetch;
+  const liveCalls = [];
+  const liveRow = (id, aliases) => ({
+    id,
+    name: id,
+    aliases,
+    max_context_length: 1048576,
+    capabilities: { completion_chat: true, reasoning: true, vision: true },
+    reasoning_efforts: ["low", "high", "max"],
+  });
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url === "https://api.mistral.ai/v1/models") {
+      liveCalls.push({ url, authorization: init?.headers?.authorization });
+      return new Response(
+        JSON.stringify({
+          data: [
+            liveRow("mistral-5-flash", ["mistral-5-0-flash"]),
+            liveRow("mistral-5-0-flash", ["mistral-5-flash"]),
+            liveRow("mistral-5-nano", ["mistral-5-0-nano"]),
+            liveRow("mistral-5-0-nano", ["mistral-5-nano"]),
+            // An alias of a model already in the shipped catalogue: the group
+            // stays represented by that row, not by a second picker entry.
+            liveRow("mistral-medium-latest", ["mistral-medium-2604", "mistral-medium"]),
+            { id: "mistral-embed-2312", aliases: ["mistral-embed"], capabilities: { completion_chat: false } },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return original(input, init);
+  };
+  try {
+    const liveAdapter = new MistralVibeAdapter(() => ({
+      apiKey: "sk-test-live-discovery",
+      baseURL: "https://api.mistral.ai/v1",
+      disabledModels: [],
+    }));
+    const rows = await discoverModels(liveAdapter, {});
+
+    assert.equal(liveCalls.length, 1, "the authenticated endpoint is asked once");
+    assert.equal(liveCalls[0].authorization, "Bearer sk-test-live-discovery");
+    assert.equal(discoverySource(), "api", "a live answer is named as the source");
+    const ids = rows.map((row) => row.id);
+    assert.equal(new Set(ids).size, ids.length, "no id is listed twice");
+    for (const id of ["mistral-5-flash", "mistral-5-nano"]) {
+      const row = rows.find((entry) => entry.id === id);
+      assert.ok(row !== undefined, `${id} is listed even though models.dev does not carry it yet`);
+      assert.equal(row.contextWindow, 1048576);
+      assert.deepEqual(row.inputModalities, ["text", "image"]);
+      assert.equal(row.reasoning, true);
+      assert.deepEqual(row.levels, ["low", "high", "max"], "the endpoint's own effort ladder is kept");
+      assert.equal(row.discovered, true);
+    }
+    assert.equal(ids.includes("mistral-5-0-flash"), false, "the new model's alias is not a second row");
+    assert.equal(ids.includes("mistral-5-0-nano"), false, "nor is Nano's");
+    assert.equal(ids.includes("mistral-medium-latest"), false, "an already-shipped model's alias is not added");
+    assert.equal(ids.includes("mistral-embed-2312"), false, "an embedding is not a chat model");
+    assert.ok(rows.some((row) => row.id === "mistral-large-9"), "the models.dev rows are still present");
+
+    const prepared = await liveAdapter.prepareCall("mistral-vibe", "mistral-5-flash");
+    assert.deepEqual(
+      prepared.model.reasoning.efforts.map((effort) => effort.id),
+      ["low", "high", "max"],
+      "the capabilities are advertised before a restart",
+    );
+
+    // The saved row reconstructs its wire map from the stored ladder: a
+    // reopened session sends the effort Mistral published for this model.
+    const saved = JSON.stringify([
+      {
+        id: "mistral-5-flash",
+        name: "mistral-5-flash",
+        contextWindow: 1048576,
+        maxTokens: 262144,
+        inputModalities: ["text", "image"],
+        reasoning: true,
+        levels: ["low", "high", "max"],
+        discovered: true,
+      },
+    ]);
+    const reopened = new MistralVibeAdapter(() => ({
+      apiKey: "test-key",
+      baseURL,
+      modelsJson: saved,
+    }));
+    const savedCall = await reopened.prepareCall("mistral-vibe", "mistral-5-flash");
+    for await (const _chunk of savedCall.stream({ ...conversation, model: "mistral-5-flash", reasoningEffort: "max" })) {
+      // Drain the local stream so the captured request is the one just sent.
+    }
+    assert.equal(captured.requests.at(-1).body.reasoning_effort, "max", "the saved ladder reaches the wire");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 await test("the generated catalogue matches models.dev for the ids it ships", async () => {
   // Guards the other half of the "outdated list" bug: a model Mistral serves has
   // to be in the catalogue with its real limits, vision flag and effort ladder.
@@ -1037,8 +1137,9 @@ await test("a model Mistral added after this bundle is discovered, stays listed 
     assert.equal(saved.reasoning, true);
 
     const repainted = await discoverModels(withOverrides({ apiKey: noKey }), {});
-    assert.equal(repainted[0].id, "mistral-large-5", "the discovered row survives the repaint");
-    assert.equal(repainted[0].discovered, true);
+    const repaintedRow = repainted.find((row) => row.id === "mistral-large-5");
+    assert.ok(repaintedRow !== undefined, "the discovered row survives the repaint");
+    assert.equal(repaintedRow.discovered, true);
 
     const persisted = withOverrides({
       settings: () => ({ ...adapter.settings(), discoveredModels: ["mistral-large-5"] }),

@@ -24,14 +24,17 @@ dependencies. The two schema helpers it needs are vendored under `vendor/`.
   control and is never sent an unsupported effort.
 - **Reasoning as a block.** `{type: "thinking"}` chunks in `delta.content` become
   `reasoning-delta`, so the harness renders thinking instead of inlining it.
-- **The catalogue is models.dev**, read field by field rather than guessed from ids:
-  `type` for chattability, `modalities.input` for the modality list, `limit.*` for the
-  windows, `reasoning_options` for the levels, `status` to drop a retired id. It is the
-  only source that names a model *and* states what it takes, so one read gives the whole
-  list — no aliasing pass, no merge against a snapshot, no key required.
-- **`/v1/models` only for a custom endpoint.** A gateway or a local server is asked
-  directly, because models.dev describes Mistral's own ids and knows nothing about what
-  that host serves.
+- **Curated metadata from models.dev, fresh ids from the endpoint.** models.dev is read
+  field by field rather than guessed from ids: `type` for chattability,
+  `modalities.input` for the modality list, `limit.*` for the windows,
+  `reasoning_options` for the levels, `status` to drop a retired id. It is the build-time
+  source of the shipped catalogue and the curated base of a refresh.
+- **A refresh with a credential also asks `GET /v1/models`.** A model can be available
+  from Mistral before models.dev lists it under the `mistral` provider. The live answer
+  is de-aliased and only genuinely new chat ids are added to the curated rows; their
+  vision, context and `reasoning_efforts` are read from the endpoint. A gateway or a
+  local server is asked directly and nothing else, because models.dev describes
+  Mistral's own ids and knows nothing about what that host serves.
 - **A settings page** at Settings → **Mistral Vibe**: both credentials with an eye
   toggle, the endpoint, and the model list with ladder, modality and window per row.
 - **A live allowance meter** left of the composer, drawn from `GET /v1/billing/budget`:
@@ -156,7 +159,7 @@ The Studio route keeps its own key, always.
 | --- | --- |
 | `GET /mistral-vibe/config` | the row as the page needs it, plus `build` — no key values |
 | `POST /mistral-vibe/config` | save keys, `baseURL`, `displayName`, `disabledModels`, `credentialCommand`, `vibeAttribution`, `userAgent`, `sendAffinity`, `imageMaxEdge`, `imageMaxBytesKb`, `offloadSeenImages`, `imageKeepBatches`, `maxRequestBytes`, `bypassRewrite`, `pillVisibility`, `authMode`, `oidcIssuer`, `oidcClientId`, `oidcAudience`, `oidcScope`, `oidcPort`, `oidcOrganizationId`, `oidcWorkspaceId` |
-| `POST /mistral-vibe/discover` | read the catalogue (models.dev, or `GET /v1/models` for a custom endpoint) and save it; answers `{source, hasCredential, added, models, persisted}` |
+| `POST /mistral-vibe/discover` | read the catalogue (models.dev, plus `GET /v1/models` when a credential is available; live only for a custom endpoint) and save it; answers `{source, hasCredential, added, models, persisted}` |
 | `GET /mistral-vibe/quota` | both monthly buckets from `GET /v1/billing/budget`, cached 5 min per endpoint and credential, with `visibility` and `providers` so the pill knows where it belongs |
 | `GET /mistral-vibe/user-agents` | the User-Agent choices and when the release list was last checked; `POST` forces a check |
 | `GET /mistral-vibe/auth` | which mechanism is selected, and what the stored session says about itself |
@@ -183,23 +186,28 @@ A level is sent only when the model publishes one:
 | `mistral-medium-2604` | off, high | `none`, `high` |
 | `codestral-2508`, `ministral-*`, `voxtral-*` | none | no `reasoning_effort` |
 
-An id models.dev does not know keeps "levels unknown": no level control, no
-`reasoning_effort` on the wire.
+An id neither models.dev nor the endpoint publishes a ladder for keeps "levels unknown":
+no level control, no `reasoning_effort` on the wire. A newly discovered row uses the
+endpoint's own `reasoning_efforts` when it sends them, mapping `none` to `off`.
 
 ## Fetching the model list
 
-**Refresh** reads the catalogue and saves it. On a Mistral endpoint that read is
-models.dev, which needs no credential; on a custom endpoint it is `GET /v1/models` with
-the draft key. What lands in the store:
+**Refresh** reads the catalogue and saves it. On a Mistral endpoint it starts from
+models.dev, which needs no credential. When a key or signed-in account is available it
+also reads `GET /v1/models` with the draft credential and merges in chat models absent
+from models.dev's `mistral` lobe, so a just-released model is listed before the mirror
+catches up. If the live read fails the models.dev rows still answer. On a custom
+endpoint only `GET /v1/models` is read. What lands in the store:
 
 - every chat model in the provider's lobe, with its name, modality list, windows and
   thinking ladder;
 - no `embedding`, `speech` or `transcription` record, and no `status: "deprecated"` id;
 - the hidden rows ticked off, so one can be restored without a fetch.
 
-If models.dev cannot be reached the page keeps the list it already shows and the button
-answers "Offline"; if the list cannot be written (read-only profile), the page says so
-instead of silently dropping the result.
+If models.dev cannot be reached a live read can still answer; with neither source
+available the page keeps the list it already shows and the button answers "Offline". If
+the list cannot be written (read-only profile), the page says so instead of silently
+dropping the result.
 
 ## Images and the prompt cache
 
