@@ -31,10 +31,11 @@ dependencies. The two schema helpers it needs are vendored under `vendor/`.
   source of the shipped catalogue and the curated base of a refresh.
 - **A refresh with a credential also asks `GET /v1/models`.** A model can be available
   from Mistral before models.dev lists it under the `mistral` provider. The live answer
-  is de-aliased and only genuinely new chat ids are added to the curated rows; their
-  vision, context and `reasoning_efforts` are read from the endpoint. A gateway or a
-  local server is asked directly and nothing else, because models.dev describes
-  Mistral's own ids and knows nothing about what that host serves.
+  is de-aliased and only chat ids not already represented by the curated rows are
+  added; their name, vision, context, reasoning flag and `reasoning_efforts` come from
+  the endpoint. A gateway or a local server uses this live read as its catalogue,
+  because models.dev describes Mistral's own ids and knows nothing about what that host
+  serves.
 - **A settings page** at Settings → **Mistral Vibe**: both credentials with an eye
   toggle, the endpoint, and the model list with ladder, modality and window per row.
 - **A live allowance meter** left of the composer, drawn from `GET /v1/billing/budget`:
@@ -90,7 +91,7 @@ Settings → **Mistral Vibe** owns every field. The same row is editable in
 | `credentialCommand` | `""` | shell command whose first output line is the bearer to send, re-read once a minute |
 | `vibeAttribution` | `true` | send `metadata.call_source: "vibe_code"` so a completion draws on the Vibe allowance instead of the API one; only sent to Mistral's own hosts |
 | `disabledModels` | `[]` | ids hidden from the picker, still listed on the page |
-| `modelsJson` | `""` | the stored model list, written by **Fetch available models** |
+| `modelsJson` | `""` | the stored model list, written by **Refresh** |
 | `maxRequestBytes` | `2500000` | largest body sent; older turns are dropped to fit, because the gateway answers `503` near 5 MB |
 | `pillVisibility` | `always` | where the monthly allowance pill shows in the composer: `always`, `selected` while the Session's model is on one of this plugin's routes, or `off` |
 | `sendAffinity` | `true` | send `x-affinity: <session id>` so one Session keeps one backend instance, which is where its prompt cache lives |
@@ -159,7 +160,7 @@ The Studio route keeps its own key, always.
 | --- | --- |
 | `GET /mistral-vibe/config` | the row as the page needs it, plus `build` — no key values |
 | `POST /mistral-vibe/config` | save keys, `baseURL`, `displayName`, `disabledModels`, `credentialCommand`, `vibeAttribution`, `userAgent`, `sendAffinity`, `imageMaxEdge`, `imageMaxBytesKb`, `offloadSeenImages`, `imageKeepBatches`, `maxRequestBytes`, `bypassRewrite`, `pillVisibility`, `authMode`, `oidcIssuer`, `oidcClientId`, `oidcAudience`, `oidcScope`, `oidcPort`, `oidcOrganizationId`, `oidcWorkspaceId` |
-| `POST /mistral-vibe/discover` | read the catalogue (models.dev, plus `GET /v1/models` when a credential is available; live only for a custom endpoint) and save it; answers `{source, hasCredential, added, models, persisted}` |
+| `POST /mistral-vibe/discover` | read and save the catalogue: on a Mistral host, models.dev merged with `GET /v1/models` when a credential is available; on a custom endpoint, `GET /v1/models`. Answers `{source, hasCredential, added, models, persisted}` |
 | `GET /mistral-vibe/quota` | both monthly buckets from `GET /v1/billing/budget`, cached 5 min per endpoint and credential, with `visibility` and `providers` so the pill knows where it belongs |
 | `GET /mistral-vibe/user-agents` | the User-Agent choices and when the release list was last checked; `POST` forces a check |
 | `GET /mistral-vibe/auth` | which mechanism is selected, and what the stored session says about itself |
@@ -177,37 +178,65 @@ credential material.
 
 ## Thinking levels
 
-A level is sent only when the model publishes one:
+A level is sent only when the model publishes one. Examples of ladders the route ships
+or discovers:
 
 | model | levels | wire |
 | --- | --- | --- |
 | `deepseek-v4-1-flash-1017` | off, low, high, max | `none`, `low`, `high`, `max` |
 | `mistral-large-4` | low, medium, high | verbatim |
 | `mistral-medium-2604` | off, high | `none`, `high` |
+| `mistral-5-flash`, `mistral-5-nano` | low, high, max | verbatim |
 | `codestral-2508`, `ministral-*`, `voxtral-*` | none | no `reasoning_effort` |
 
 An id neither models.dev nor the endpoint publishes a ladder for keeps "levels unknown":
-no level control, no `reasoning_effort` on the wire. A newly discovered row uses the
-endpoint's own `reasoning_efforts` when it sends them, mapping `none` to `off`.
+no level control, no `reasoning_effort` on the wire. A live-discovered row reads the
+endpoint's `reasoning_efforts`, mapping `none` to `off`, and keeps that ladder after a
+restart so the selected effort still reaches the wire.
 
 ## Fetching the model list
 
-**Refresh** reads the catalogue and saves it. On a Mistral endpoint it starts from
-models.dev, which needs no credential. When a key or signed-in account is available it
-also reads `GET /v1/models` with the draft credential and merges in chat models absent
-from models.dev's `mistral` lobe, so a just-released model is listed before the mirror
-catches up. If the live read fails the models.dev rows still answer. On a custom
-endpoint only `GET /v1/models` is read. What lands in the store:
+**Refresh** asks the catalogue sources, merges them, and writes the whole list to
+`modelsJson`. The picker then serves that stored list without a network call.
 
-- every chat model in the provider's lobe, with its name, modality list, windows and
-  thinking ladder;
-- no `embedding`, `speech` or `transcription` record, and no `status: "deprecated"` id;
+On a Mistral host (`*.mistral.ai`) the read has two parts:
+
+1. **Curated rows from models.dev.** This needs no credential. Each non-deprecated chat
+   record in the `mistral` lobe supplies its display name, modality list, context and
+   output windows, and `reasoning_options` ladder.
+2. **A live read of `GET /v1/models`.** When a credential is available — a draft key
+   typed on the page, a stored or command-minted key, or the signed-in account's ID
+   token with its tenant headers — the route also asks the endpoint. A chat model whose
+   id and aliases are not represented by the curated rows is added when the endpoint
+   reports `completion_chat` (or does not say otherwise and its id is a chat family).
+   Its name, `max_context_length`, vision, reasoning flag and `reasoning_efforts` come
+   from that answer. Alias groups collapse to one row; for example `mistral-5-flash`
+   and `mistral-5-0-flash` are one model, not two entries in the picker.
+
+The live read is what makes a model available on Refresh day, before models.dev adds it
+to the `mistral` lobe. It is best-effort: if the endpoint refuses or cannot be reached,
+the curated rows still answer. Without any credential the refresh reads only
+models.dev, so a model missing from that lobe stays absent until a credential is
+available. If models.dev itself cannot be reached, the live read can still answer using
+the stored or shipped rows as its base.
+
+On a custom `baseURL`, `GET /v1/models` is the catalogue. Rows whose ids models.dev
+knows may borrow its curated metadata; everything else keeps what the endpoint reports.
+
+What lands in the store:
+
+- every non-deprecated chat model in models.dev's `mistral` lobe, with its curated
+  name, modality list, windows and thinking ladder;
+- every additional chat id the live endpoint reports that is not already represented
+  by those rows or the shipped catalogue, with its fields from the endpoint;
+- no `embedding`, `speech` or `transcription` record, and no `status: "deprecated"`
+  curated id; retired and internal aliases of an already represented model are not
+  re-added by the live read;
 - the hidden rows ticked off, so one can be restored without a fetch.
 
-If models.dev cannot be reached a live read can still answer; with neither source
-available the page keeps the list it already shows and the button answers "Offline". If
-the list cannot be written (read-only profile), the page says so instead of silently
-dropping the result.
+With neither source available, the page keeps the list it already shows and the button
+answers "Offline". If the list cannot be written (read-only profile), the page says so
+instead of silently dropping the result.
 
 ## Images and the prompt cache
 
@@ -284,7 +313,7 @@ npm run test:client      # the browser half, rendered against a React stub
 npm run check            # node --check both halves, the suites, then the audit
 npm run audit:harness    # this adapter through the installed harness's own validators
 npm run sync:models      # rewrite MODEL_CATALOGUE from models.dev
-npm run probe            # live /v1/models read with the stored key (gateway path)
+npm run probe            # live chat + raw control request; key from env or profile row
 npm run stamp            # rewrite the BUILD stamp in lib/index.js
 ```
 
